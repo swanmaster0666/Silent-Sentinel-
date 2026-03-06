@@ -1,0 +1,736 @@
+sudo apt update
+sudo apt install -y python3-opencv python3-pip gstreamer1.0-tools
+pip3 install pyserial pycuda matplotlib Jetson.GPIO#!/usr/bin/env python3
+import socket, time, json, math, random
+
+HOST = "127.0.0.1"
+PORT = 9001
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((HOST, PORT))
+srv.listen(1)
+print(f"Listening on {HOST}:{PORT}")
+conn, addr = srv.accept()
+print("Client:", addr)
+
+t = 0.0
+while True:
+    t += 0.05
+    rf_coherence = max(0.0, min(1.0, 0.82 - 0.18 * abs(math.sin(t * 0.4)) + random.uniform(-0.02, 0.02)))
+    rf_anomaly = 1.0 - rf_coherence
+    msg = {
+        "rf_coherence": rf_coherence,
+        "rf_anomaly": rf_anomaly,
+        "snr": 20 + 5 * math.sin(t * 0.3),
+        "band": "433MHz"
+    }
+    conn.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+    time.sleep(0.05)python3 cam_pulse_integrated.py \
+  --engine model.engine \
+  --imu-port /dev/ttyUSB0 \
+  --imu-baud 115200 \
+  --rf-host 127.0.0.1 \
+  --rf-port 9001 \
+  --threshold 0.72 \
+  --pin 33#!/usr/bin/env python3
+"""
+CAM-Pulse Integrated Runtime
+- TensorRT + CSI camera
+- Serial IMU JSON input
+- RF TCP socket JSON input
+- GPIO alert output
+- live Matplotlib dashboard
+- persistent lineage prior
+
+Example IMU serial JSON line:
+{"ax":0.01,"ay":0.02,"az":0.98,"gx":0.1,"gy":-0.2,"gz":0.05,"imu_stability":0.84,"gait":0.67}
+
+Example RF socket JSON line:
+{"rf_coherence":0.81,"rf_anomaly":0.14,"snr":22.5,"band":"433MHz"}
+"""
+
+from __future__ import annotations
+
+import os
+import cv2
+import json
+import math
+import time
+import socket
+import signal
+import serial
+import logging
+import argparse
+import threading
+from dataclasses import dataclass
+from collections import deque
+from typing import Tuple
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+import tensorrt as trt
+import pycuda.driver as cuda
+import pycuda.autoinit  # noqa: F401
+import Jetson.GPIO as GPIO
+
+
+# =========================
+# CLI
+# =========================
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", default="model.engine")
+parser.add_argument("--pin", type=int, default=33)
+parser.add_argument("--threshold", type=float, default=0.75)
+
+parser.add_argument("--imu-port", default="/dev/ttyUSB0")
+parser.add_argument("--imu-baud", type=int, default=115200)
+
+parser.add_argument("--rf-host", default="127.0.0.1")
+parser.add_argument("--rf-port", type=int, default=9001)
+
+parser.add_argument("--sensor-id", type=int, default=0)
+parser.add_argument("--width", type=int, default=1280)
+parser.add_argument("--height", type=int, default=720)
+parser.add_argument("--display-width", type=int, default=960)
+parser.add_argument("--display-height", type=int, default=540)
+parser.add_argument("--framerate", type=int, default=30)
+
+parser.add_argument("--headless", action="store_true", help="Disable OpenCV window")
+args = parser.parse_args()
+
+
+# =========================
+# Logging / globals
+# =========================
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+STOP = False
+
+
+def _handle_signal(signum, frame):
+    global STOP
+    STOP = True
+
+
+signal.signal(signal.SIGINT, _handle_signal)
+signal.signal(signal.SIGTERM, _handle_signal)
+
+
+# =========================
+# Patent-style state
+# =========================
+@dataclass
+class LineagePrior:
+    covenant: float = 0.5
+    defiance: float = 0.1
+
+    def load(self, path: str = "lineage.json") -> None:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.covenant = float(data.get("covenant", 0.5))
+            self.defiance = float(data.get("defiance", 0.1))
+
+    def save(self, path: str = "lineage.json") -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"covenant": self.covenant, "defiance": self.defiance},
+                f,
+                indent=2,
+            )
+
+    def update(self, covenant_action: bool, path: str = "lineage.json") -> None:
+        if covenant_action:
+            self.covenant = min(1.0, self.covenant + 0.12)
+        else:
+            self.defiance = min(1.0, self.defiance + 0.08)
+        self.save(path)
+
+    def prior(self) -> float:
+        return math.exp(0.6 * self.covenant + 0.4 * self.defiance)
+
+
+class EWMA:
+    def __init__(self, lam: float = 0.95):
+        self.lam = lam
+        self.value = None
+
+    def update(self, x: float) -> float:
+        if self.value is None:
+            self.value = x
+        else:
+            self.value = self.lam * self.value + (1.0 - self.lam) * x
+        return self.value
+
+
+def compute_cri(C_t: float, gait: float, imu: float, rf: float,
+                lineage: LineagePrior, phi_ewma: EWMA, abyss_ewma: EWMA) -> Tuple[float, float, float]:
+    phi_raw = lineage.prior()
+    abyss_raw = 1.0 - (0.4 * gait + 0.3 * imu + 0.3 * rf)
+
+    phi = phi_ewma.update(phi_raw)
+    abyss = abyss_ewma.update(abyss_raw)
+
+    cri = C_t + 0.35 * phi - 0.25 * abyss
+    cri = float(np.clip(cri, 0.0, 1.0))
+    return cri, phi, abyss
+
+
+# =========================
+# Camera
+# =========================
+def gstreamer_pipeline(
+    sensor_id: int = 0,
+    capture_width: int = 1280,
+    capture_height: int = 720,
+    display_width: int = 960,
+    display_height: int = 540,
+    framerate: int = 30,
+    flip_method: int = 0,
+) -> str:
+    return (
+        f"nvarguscamerasrc sensor-id={sensor_id} ! "
+        f"video/x-raw(memory:NVMM), width=(int){capture_width}, height=(int){capture_height}, "
+        f"format=(string)NV12, framerate=(fraction){framerate}/1 ! "
+        f"nvvidconv flip-method={flip_method} ! "
+        f"video/x-raw, width=(int){display_width}, height=(int){display_height}, format=(string)BGRx ! "
+        f"videoconvert ! video/x-raw, format=(string)BGR ! appsink drop=true sync=false"
+    )
+
+
+# =========================
+# TensorRT
+# =========================
+class TRTInfer:
+    def __init__(self, engine_path: str):
+        if not os.path.exists(engine_path):
+            raise FileNotFoundError(f"TensorRT engine not found: {engine_path}")
+
+        self.runtime = trt.Runtime(TRT_LOGGER)
+        with open(engine_path, "rb") as f:
+            engine_bytes = f.read()
+
+        self.engine = self.runtime.deserialize_cuda_engine(engine_bytes)
+        if self.engine is None:
+            raise RuntimeError("Failed to deserialize TensorRT engine")
+
+        self.context = self.engine.create_execution_context()
+        if self.context is None:
+            raise RuntimeError("Failed to create TensorRT execution context")
+
+        self.input_name, self.output_name = self._discover_io_names()
+        self.input_shape = tuple(self.engine.get_tensor_shape(self.input_name))
+        self.output_shape = tuple(self.engine.get_tensor_shape(self.output_name))
+        self.input_dtype = trt.nptype(self.engine.get_tensor_dtype(self.input_name))
+        self.output_dtype = trt.nptype(self.engine.get_tensor_dtype(self.output_name))
+
+        self._resolve_dynamic_shapes()
+
+        self.host_input, self.device_input = self._alloc_buffer(self.input_shape, self.input_dtype)
+        self.host_output, self.device_output = self._alloc_buffer(self.output_shape, self.output_dtype)
+        self.stream = cuda.Stream()
+
+        self.context.set_tensor_address(self.input_name, int(self.device_input))
+        self.context.set_tensor_address(self.output_name, int(self.device_output))
+
+        logging.info("TensorRT input=%s %s output=%s %s",
+                     self.input_name, self.input_shape, self.output_name, self.output_shape)
+
+    def _discover_io_names(self) -> Tuple[str, str]:
+        input_name = None
+        output_name = None
+        for i in range(self.engine.num_io_tensors):
+            name = self.engine.get_tensor_name(i)
+            mode = self.engine.get_tensor_mode(name)
+            if mode == trt.TensorIOMode.INPUT and input_name is None:
+                input_name = name
+            elif mode == trt.TensorIOMode.OUTPUT and output_name is None:
+                output_name = name
+        if input_name is None or output_name is None:
+            raise RuntimeError("Could not find TensorRT input/output tensors")
+        return input_name, output_name
+
+    def _resolve_dynamic_shapes(self):
+        if any(dim == -1 for dim in self.input_shape):
+            concrete_input = (1, 3, 224, 224)
+            self.context.set_input_shape(self.input_name, concrete_input)
+            self.input_shape = concrete_input
+
+        if any(dim == -1 for dim in self.output_shape):
+            self.output_shape = (1, 1)
+
+    @staticmethod
+    def _alloc_buffer(shape: Tuple[int, ...], dtype):
+        size = int(np.prod(shape))
+        host = cuda.pagelocked_empty(size, dtype)
+        device = cuda.mem_alloc(host.nbytes)
+        return host, device
+
+    def preprocess(self, frame_bgr: np.ndarray) -> np.ndarray:
+        if len(self.input_shape) != 4:
+            raise RuntimeError(f"Expected NCHW input, got {self.input_shape}")
+        _, c, h, w = self.input_shape
+        if c != 3:
+            raise RuntimeError(f"Expected 3 channels, got {self.input_shape}")
+
+        resized = cv2.resize(frame_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        x = rgb.astype(np.float32) / 255.0
+        x = np.transpose(x, (2, 0, 1))
+        x = np.expand_dims(x, axis=0)
+        return x.astype(self.input_dtype, copy=False)
+
+    def infer(self, frame_bgr: np.ndarray) -> np.ndarray:
+        x = self.preprocess(frame_bgr)
+        np.copyto(self.host_input, x.ravel())
+        cuda.memcpy_htod_async(self.device_input, self.host_input, self.stream)
+        ok = self.context.execute_async_v3(stream_handle=self.stream.handle)
+        if not ok:
+            raise RuntimeError("TensorRT execute_async_v3 failed")
+        cuda.memcpy_dtoh_async(self.host_output, self.device_output, self.stream)
+        self.stream.synchronize()
+        return np.array(self.host_output).reshape(self.output_shape)
+
+    @staticmethod
+    def decode_output(output: np.ndarray) -> float:
+        val = float(output.ravel()[0])
+        if val < 0.0 or val > 1.0:
+            val = 1.0 / (1.0 + math.exp(-val))
+        return float(np.clip(val, 0.0, 1.0))
+
+
+# =========================
+# Serial IMU
+# =========================
+class SerialIMUBus:
+    def __init__(self, port="/dev/ttyUSB0", baudrate=115200, timeout=0.2):
+        self.port = port
+        self.baudrate = baudrate
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._latest = {
+            "gait": 0.5,
+            "imu": 0.5,
+            "ax": 0.0,
+            "ay": 0.0,
+            "az": 1.0,
+            "gx": 0.0,
+            "gy": 0.0,
+            "gz": 0.0,
+            "timestamp": time.time(),
+        }
+        self._ser = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def _connect(self):
+        while not STOP:
+            try:
+                logging.info("Connecting IMU serial: %s @ %d", self.port, self.baudrate)
+                self._ser = serial.Serial(self.port, self.baudrate, timeout=self.timeout)
+                logging.info("IMU serial connected")
+                return
+            except Exception as e:
+                logging.warning("IMU connection failed: %s", e)
+                time.sleep(1.0)
+
+    @staticmethod
+    def _derive_imu_stability(ax, ay, az, gx, gy, gz):
+        a_mag = math.sqrt(ax * ax + ay * ay + az * az)
+        g_mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+
+        accel_error = abs(a_mag - 1.0)
+        gyro_penalty = min(g_mag / 3.0, 1.0)
+        accel_penalty = min(accel_error / 0.35, 1.0)
+
+        stability = 1.0 - (0.55 * gyro_penalty + 0.45 * accel_penalty)
+        return float(np.clip(stability, 0.0, 1.0))
+
+    def _run(self):
+        global STOP
+        self._connect()
+
+        while not STOP:
+            if self._ser is None or not self._ser.is_open:
+                self._connect()
+                continue
+            try:
+                line = self._ser.readline()
+                if not line:
+                    continue
+
+                payload = json.loads(line.decode("utf-8", errors="ignore").strip())
+
+                ax = float(payload.get("ax", 0.0))
+                ay = float(payload.get("ay", 0.0))
+                az = float(payload.get("az", 1.0))
+                gx = float(payload.get("gx", 0.0))
+                gy = float(payload.get("gy", 0.0))
+                gz = float(payload.get("gz", 0.0))
+
+                imu_val = payload.get("imu_stability")
+                if imu_val is None:
+                    imu_val = self._derive_imu_stability(ax, ay, az, gx, gy, gz)
+                else:
+                    imu_val = float(np.clip(float(imu_val), 0.0, 1.0))
+
+                gait_val = payload.get("gait")
+                if gait_val is None:
+                    gait_val = float(np.clip(0.65 - 0.2 * abs(abs(az) - 1.0), 0.0, 1.0))
+                else:
+                    gait_val = float(np.clip(float(gait_val), 0.0, 1.0))
+
+                latest = {
+                    "gait": gait_val,
+                    "imu": imu_val,
+                    "ax": ax,
+                    "ay": ay,
+                    "az": az,
+                    "gx": gx,
+                    "gy": gy,
+                    "gz": gz,
+                    "timestamp": time.time(),
+                }
+
+                with self._lock:
+                    self._latest = latest
+
+            except json.JSONDecodeError:
+                continue
+            except Exception as e:
+                logging.warning("IMU read error: %s", e)
+                try:
+                    if self._ser:
+                        self._ser.close()
+                except Exception:
+                    pass
+                self._ser = None
+                time.sleep(0.5)
+
+    def latest(self):
+        with self._lock:
+            return dict(self._latest)
+
+
+# =========================
+# RF TCP feed
+# =========================
+class RFSocketBus:
+    def __init__(self, host="127.0.0.1", port=9001):
+        self.host = host
+        self.port = port
+        self._lock = threading.Lock()
+        self._latest = {
+            "rf": 0.8,
+            "rf_anomaly": 0.1,
+            "snr": 0.0,
+            "band": "unknown",
+            "timestamp": time.time(),
+        }
+        self._sock = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def _connect(self):
+        while not STOP:
+            try:
+                logging.info("Connecting RF socket: %s:%d", self.host, self.port)
+                self._sock = socket.create_connection((self.host, self.port), timeout=3.0)
+                self._sock.settimeout(1.0)
+                logging.info("RF socket connected")
+                return
+            except Exception as e:
+                logging.warning("RF socket connection failed: %s", e)
+                time.sleep(1.0)
+
+    def _run(self):
+        global STOP
+        self._connect()
+        buffer = b""
+
+        while not STOP:
+            if self._sock is None:
+                self._connect()
+                buffer = b""
+                continue
+
+            try:
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("RF socket closed")
+                buffer += chunk
+
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    payload = json.loads(line.decode("utf-8", errors="ignore").strip())
+
+                    rf_coherence = payload.get("rf_coherence")
+                    rf_anomaly = float(np.clip(float(payload.get("rf_anomaly", 0.0)), 0.0, 1.0))
+                    snr = float(payload.get("snr", 0.0))
+                    band = str(payload.get("band", "unknown"))
+
+                    if rf_coherence is None:
+                        rf_val = 1.0 - rf_anomaly
+                    else:
+                        rf_val = float(np.clip(float(rf_coherence), 0.0, 1.0))
+
+                    latest = {
+                        "rf": rf_val,
+                        "rf_anomaly": rf_anomaly,
+                        "snr": snr,
+                        "band": band,
+                        "timestamp": time.time(),
+                    }
+                    with self._lock:
+                        self._latest = latest
+
+            except socket.timeout:
+                continue
+            except json.JSONDecodeError:
+                continue
+            except Exception as e:
+                logging.warning("RF socket read error: %s", e)
+                try:
+                    if self._sock:
+                        self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+                time.sleep(0.5)
+
+    def latest(self):
+        with self._lock:
+            return dict(self._latest)
+
+
+# =========================
+# Dashboard
+# =========================
+class LiveDashboard:
+    def __init__(self, threshold: float, maxlen: int = 300):
+        self.threshold = threshold
+        self.maxlen = maxlen
+
+        self.t = deque(maxlen=maxlen)
+        self.cri = deque(maxlen=maxlen)
+        self.vision = deque(maxlen=maxlen)
+        self.gait = deque(maxlen=maxlen)
+        self.imu = deque(maxlen=maxlen)
+        self.rf = deque(maxlen=maxlen)
+        self.phi = deque(maxlen=maxlen)
+        self.abyss = deque(maxlen=maxlen)
+
+        plt.ion()
+        self.fig, self.ax = plt.subplots(figsize=(12, 6))
+
+    def update(self, ts, cri, vision, gait, imu, rf, phi, abyss, status_text):
+        self.t.append(ts)
+        self.cri.append(cri)
+        self.vision.append(vision)
+        self.gait.append(gait)
+        self.imu.append(imu)
+        self.rf.append(rf)
+        self.phi.append(phi)
+        self.abyss.append(abyss)
+
+        self.ax.clear()
+        self.ax.plot(self.t, self.cri, label="CRI")
+        self.ax.plot(self.t, self.vision, label="Vision", alpha=0.7)
+        self.ax.plot(self.t, self.gait, label="Gait", alpha=0.7)
+        self.ax.plot(self.t, self.imu, label="IMU", alpha=0.7)
+        self.ax.plot(self.t, self.rf, label="RF", alpha=0.7)
+        self.ax.plot(self.t, self.abyss, label="Abyss", alpha=0.7)
+
+        self.ax.axhline(self.threshold, linestyle="--", label=f"Threshold {self.threshold:.2f}")
+        self.ax.set_ylim(0.0, 1.15)
+        self.ax.set_xlabel("Time (s)")
+        self.ax.set_ylabel("Value")
+        self.ax.grid(True, alpha=0.3)
+        self.ax.legend(loc="upper left")
+
+        self.ax.text(
+            0.01,
+            0.98,
+            status_text,
+            transform=self.ax.transAxes,
+            va="top",
+            fontsize=10,
+            bbox=dict(boxstyle="round", alpha=0.15),
+        )
+
+        self.fig.canvas.draw()
+        self.fig.canvas.flush_events()
+        plt.pause(0.001)
+
+    def close(self):
+        plt.ioff()
+        plt.close(self.fig)
+
+
+# =========================
+# GPIO
+# =========================
+def gpio_setup(pin: int):
+    GPIO.setmode(GPIO.BOARD)
+    GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
+
+
+def gpio_set(pin: int, enabled: bool):
+    GPIO.output(pin, GPIO.HIGH if enabled else GPIO.LOW)
+
+
+# =========================
+# Main
+# =========================
+def main():
+    global STOP
+
+    lineage = LineagePrior()
+    lineage.load()
+
+    phi_ewma = EWMA(0.95)
+    abyss_ewma = EWMA(0.95)
+
+    gpio_setup(args.pin)
+
+    imu_bus = SerialIMUBus(port=args.imu_port, baudrate=args.imu_baud)
+    imu_bus.start()
+
+    rf_bus = RFSocketBus(host=args.rf_host, port=args.rf_port)
+    rf_bus.start()
+
+    infer = TRTInfer(args.engine)
+
+    cap = cv2.VideoCapture(
+        gstreamer_pipeline(
+            sensor_id=args.sensor_id,
+            capture_width=args.width,
+            capture_height=args.height,
+            display_width=args.display_width,
+            display_height=args.display_height,
+            framerate=args.framerate,
+        ),
+        cv2.CAP_GSTREAMER,
+    )
+
+    if not cap.isOpened():
+        raise RuntimeError("Failed to open CSI camera")
+
+    dashboard = LiveDashboard(threshold=args.threshold)
+
+    t0 = time.time()
+    fps_t0 = time.time()
+    frames = 0
+    fps = 0.0
+
+    logging.info("Integrated runtime started")
+    logging.info("Keys: C=covenant, D=defiance, Q=quit")
+
+    while not STOP:
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            continue
+
+        vision_score = infer.decode_output(infer.infer(frame))
+        imu_data = imu_bus.latest()
+        rf_data = rf_bus.latest()
+
+        cri, phi, abyss = compute_cri(
+            vision_score,
+            imu_data["gait"],
+            imu_data["imu"],
+            rf_data["rf"],
+            lineage,
+            phi_ewma,
+            abyss_ewma,
+        )
+
+        alert = cri >= args.threshold
+        gpio_set(args.pin, alert)
+
+        frames += 1
+        now = time.time()
+        dt = now - fps_t0
+        if dt >= 1.0:
+            fps = frames / dt
+            fps_t0 = now
+            frames = 0
+
+        status_text = (
+            f"CRI={cri:.3f} | Vision={vision_score:.3f} | "
+            f"Gait={imu_data['gait']:.3f} | IMU={imu_data['imu']:.3f} | RF={rf_data['rf']:.3f}\n"
+            f"Phi={phi:.3f} | Abyss={abyss:.3f} | Alert={'ON' if alert else 'OFF'} | FPS={fps:.1f}\n"
+            f"SNR={rf_data['snr']:.1f} | Band={rf_data['band']} | "
+            f"Covenant={lineage.covenant:.2f} | Defiance={lineage.defiance:.2f}"
+        )
+
+        dashboard.update(
+            ts=now - t0,
+            cri=cri,
+            vision=vision_score,
+            gait=imu_data["gait"],
+            imu=imu_data["imu"],
+            rf=rf_data["rf"],
+            phi=phi,
+            abyss=abyss,
+            status_text=status_text,
+        )
+
+        if not args.headless:
+            overlay = frame.copy()
+            lines = [
+                f"CRI: {cri:.3f}",
+                f"Vision: {vision_score:.3f}",
+                f"Gait: {imu_data['gait']:.3f}  IMU: {imu_data['imu']:.3f}",
+                f"RF: {rf_data['rf']:.3f}  SNR: {rf_data['snr']:.1f}  Band: {rf_data['band']}",
+                f"Phi: {phi:.3f}  Abyss: {abyss:.3f}",
+                f"Alert: {'ON' if alert else 'OFF'}  FPS: {fps:.1f}",
+                "Keys: C covenant | D defiance | Q quit",
+            ]
+            y = 30
+            color = (0, 255, 0) if not alert else (0, 0, 255)
+            for line in lines:
+                cv2.putText(
+                    overlay, line, (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA
+                )
+                y += 30
+
+            cv2.imshow("CAM-Pulse Integrated Runtime", overlay)
+            key = cv2.waitKey(1) & 0xFF
+        else:
+            key = cv2.waitKey(1) & 0xFF
+
+        if key == ord("c"):
+            lineage.update(True)
+            logging.info("Covenant action recorded")
+        elif key == ord("d"):
+            lineage.update(False)
+            logging.info("Defiance action recorded")
+        elif key == ord("q") or key == 27:
+            STOP = True
+
+    cap.release()
+    cv2.destroyAllWindows()
+    dashboard.close()
+    GPIO.cleanup()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        logging.error("FATAL: %s", e)
+        try:
+            GPIO.cleanup()
+        except Exception:
+            pass
+        raise
